@@ -398,19 +398,49 @@ SCOPES = [
 
 SHEET_ID = "1mfb3VL-6bHoD9SPQdXhoyFl5lmBY5LwLxrosbYdE_6o"
 DRIVE_FOLDER_ID = "0AGQ8hSSgFX9SUk9PVA" 
-APPROVER_EMAILS = [
+# APPROVER_EMAILS = [
+#     "nidhi.tigga@grayquest.com",
+#     "raja.baslas@grayquest.com",
+#     "anchal.goel@grayquest.com",
+#     "ranjeet@grayquest.com",
+# ]
+
+HOD_EMAIL = "ranjeet@grayquest.com"
+HOD_NAME = "Ranjeet Singh"
+
+CREDIT_APPROVERS = [
     "nidhi.tigga@grayquest.com",
     "raja.baslas@grayquest.com",
     "anchal.goel@grayquest.com",
-    "ranjeet@grayquest.com",
 ]
+
+COLLECTIONS_MANAGERS = {
+    "Abhishek Poojary": "abhishek.poojari@grayquest.com",
+    "Riya Rajbhar": "riya.rajbhar@grayquest.com",
+    "Vinayak Katke": "vinayak.katke@grayquest.com",
+    "Hanumanthraju": "hanumanthraju.h@grayquest.com",
+}
+
+APPROVER_EMAILS = CREDIT_APPROVERS + list(COLLECTIONS_MANAGERS.values()) + [HOD_EMAIL]
 
 ROLE_LABELS = {
     "nidhi.tigga@grayquest.com": "Senior Credit Manager",
     "raja.baslas@grayquest.com": "Senior Credit Manager",
     "anchal.goel@grayquest.com": "Senior Credit Manager",
+    "abhishek.poojari@grayquest.com": "AGM - Collections",
+    "riya.rajbhar@grayquest.com": "Senior Collection Manager",
+    "vinayak.katke@grayquest.com": "Senior Collection Manager",
+    "hanumanthraju.h@grayquest.com": "Senior Collection Manager",
     "ranjeet@grayquest.com": "Credit & Risk HOD",
 }
+
+TEAM_CREDIT = "Credit"
+TEAM_COLLECTIONS = "Collections"
+TEAMS = [TEAM_CREDIT, TEAM_COLLECTIONS]
+
+COLLECTIONS_LEAVES_TAB = "Collections Leaves"
+COLLECTIONS_EMPLOYEES_TAB = "Employees2"
+
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx5QJ04f-0IVWZNDIT21Aj8S92Z5Wip-PNIxHzphdwMiDfe4OVzue8a0h_y7PO9Cw3e/exec"
 APPROVAL_LINK_BASE_URL = "https://script.google.com/a/macros/grayquest.com/s/AKfycbxMAY1FLsU7KkJKkwfxpQLQlkcKiS_ro_XnnlcsATI_RKTAM30tz9ToC1Ohm2oZze4P/exec"
 APPROVAL_TOKEN = st.secrets["general"]["approval_token"]
@@ -424,11 +454,7 @@ current_user_name = st.user.name
 
 is_actual_approver = (current_user_email in APPROVER_EMAILS)
 
-DUAL_ROLE_EMAILS = [
-    "nidhi.tigga@grayquest.com",
-    "raja.baslas@grayquest.com",
-    "anchal.goel@grayquest.com",
-]
+DUAL_ROLE_EMAILS = CREDIT_APPROVERS + list(COLLECTIONS_MANAGERS.values())
 
 if current_user_email in DUAL_ROLE_EMAILS:
     if "login_role_choice" not in st.session_state:
@@ -525,10 +551,40 @@ def upload_document(uploaded_file):
     return file_info["webViewLink"]
 
 
+COLLECTIONS_LEAVE_COLUMNS = [
+    "Request ID", "Employee Name", "Leave Type", "From", "To",
+    "Reason", "Status", "Other Description", "Document Link", "Applied On",
+    "Senior Manager",
+]
+COLLECTIONS_EMPLOYEE_COLUMNS = ["Employee Name", "Email", "Active", "Senior Manager"]
+
+
+def get_or_create_tab(tab_name, headers):
+    creds = Credentials.from_service_account_file("secrets/service_account.json", scopes=SCOPES)
+    book = gspread.authorize(creds).open_by_key(SHEET_ID)
+    try:
+        return book.worksheet(tab_name)
+    except gspread.exceptions.WorksheetNotFound:
+        tab = book.add_worksheet(title=tab_name, rows=1000, cols=26)
+        tab.append_row(headers)
+        return tab
+
+
+@st.cache_resource
+def get_collections_sheet():
+    return get_or_create_tab(COLLECTIONS_LEAVES_TAB, COLLECTIONS_LEAVE_COLUMNS)
+
+
+@st.cache_resource
+def get_employees2_sheet():
+    return get_or_create_tab(COLLECTIONS_EMPLOYEES_TAB, COLLECTIONS_EMPLOYEE_COLUMNS)
+
+
 @st.cache_data(ttl=30)
 def load_leave_requests():
-    sheet = get_sheet()
-    return sheet.get_all_records()
+    credit_rows = [dict(r, Team=TEAM_CREDIT) for r in get_sheet().get_all_records()]
+    collections_rows = [dict(r, Team=TEAM_COLLECTIONS) for r in get_collections_sheet().get_all_records()]
+    return credit_rows + collections_rows
 
 @st.cache_resource
 def get_employees_sheet():
@@ -541,15 +597,52 @@ def load_employees():
     sheet = get_employees_sheet()
     return sheet.get_all_records()
 
-EMPLOYEE_COLUMNS = ["Employee Name", "Email", "Active"]
+@st.cache_data(ttl=30)
+def load_employees2():
+    return get_employees2_sheet().get_all_records()
+
+EMPLOYEE_COLUMNS = ["Employee Name", "Email", "Active", "Senior Manager"]
 
 def employees_to_df(records):
     if not records:
         return pd.DataFrame(columns=EMPLOYEE_COLUMNS)
-    return pd.DataFrame(records)
+    df = pd.DataFrame(records)
+    for col in EMPLOYEE_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    df["Senior Manager"] = df["Senior Manager"].fillna("").astype(str).str.strip()
+    return df
+
+def find_collections_employee(email):
+    for r in load_employees2():
+        if str(r.get("Email", "")).strip().lower() == email.strip().lower():
+            return r
+    return {}
+
+def save_collections_employee(name, email, senior_manager):
+    sheet = get_employees2_sheet()
+    records = sheet.get_all_records()
+    for idx, r in enumerate(records, start=2):
+        if str(r.get("Email", "")).strip().lower() == email.strip().lower():
+            if str(r.get("Senior Manager", "")).strip() != senior_manager:
+                sheet.update_cell(idx, 4, senior_manager)
+            return
+    sheet.append_row([name, email, "TRUE", senior_manager])
+
+def team_availability_employees():
+    credit_df = employees_to_df(load_employees())
+    collections_df = employees_to_df(load_employees2())
+    if current_user_email == HOD_EMAIL:
+        return pd.concat([credit_df, collections_df], ignore_index=True)
+    for name, email in COLLECTIONS_MANAGERS.items():
+        if current_user_email == email:
+            return collections_df[collections_df["Senior Manager"] == name]
+    return credit_df
 
 def register_employee_if_new(name, email):
     if not email:
+        return
+    if find_collections_employee(email):
         return
     sheet = get_employees_sheet()
     records = sheet.get_all_records()
@@ -568,6 +661,7 @@ def deactivate_employee(email):
             break
     st.cache_data.clear()
 
+
 if "employee_registered" not in st.session_state:
     register_employee_if_new(current_user_name, current_user_email)
     st.session_state.employee_registered = True
@@ -575,25 +669,92 @@ if "employee_registered" not in st.session_state:
 LEAVE_COLUMNS = [
     "Request ID", "Employee Name", "Leave Type", "From", "To",
     "Reason", "Status", "Other Description", "Document Link", "Applied On",
+    "Team", "Senior Manager",
 ]
 
 def records_to_df(records):
     if not records:
         return pd.DataFrame(columns=LEAVE_COLUMNS)
-    return pd.DataFrame(records)
+    df = pd.DataFrame(records)
+    for col in ["Team", "Senior Manager"]:
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("").astype(str).str.strip()
+    return df
 
 
-def next_request_id(existing_rows):
+def visible_requests(df):
+    if current_user_email == HOD_EMAIL or df.empty:
+        return df
+    for name, email in COLLECTIONS_MANAGERS.items():
+        if current_user_email == email:
+            return df[(df["Team"] == TEAM_COLLECTIONS) & (df["Senior Manager"] == name)]
+    return df[df["Team"] == TEAM_CREDIT]
+
+
+def route_request(team, senior_manager_name):
+    if current_user_email in APPROVER_EMAILS:
+        return HOD_EMAIL
+    if team == TEAM_COLLECTIONS:
+        return COLLECTIONS_MANAGERS[senior_manager_name]
+    return ",".join(CREDIT_APPROVERS + [HOD_EMAIL])
+
+
+def my_team():
+    if current_user_email in COLLECTIONS_MANAGERS.values():
+        return TEAM_COLLECTIONS
+    if current_user_email in CREDIT_APPROVERS:
+        return TEAM_CREDIT
+    if find_collections_employee(current_user_email):
+        return TEAM_COLLECTIONS
+    return None
+
+
+def select_team_and_manager(key_prefix):
+    if current_user_email in APPROVER_EMAILS:
+        team = my_team() or TEAM_CREDIT
+        st.info(f"Team: {team}. Your request will be sent to {HOD_NAME} (HOD).")
+        return team, HOD_NAME
+
+    saved = find_collections_employee(current_user_email)
+    saved_team = TEAM_COLLECTIONS if saved else None
+    saved_sm = str(saved.get("Senior Manager", "")).strip()
+
+    team = st.selectbox(
+        "Team",
+        TEAMS,
+        index=TEAMS.index(saved_team) if saved_team in TEAMS else None,
+        placeholder="Select your team",
+        key=f"{key_prefix}_team",
+    )
+    senior_manager = ""
+    if team == TEAM_COLLECTIONS:
+        sm_names = list(COLLECTIONS_MANAGERS.keys())
+        senior_manager = st.selectbox(
+            "Senior Manager",
+            sm_names,
+            index=sm_names.index(saved_sm) if saved_sm in sm_names else None,
+            placeholder="Select your senior manager",
+            key=f"{key_prefix}_sm",
+        )
+    return team, senior_manager
+
+
+def leave_sheet_for(team):
+    return get_collections_sheet() if team == TEAM_COLLECTIONS else get_sheet()
+
+
+def next_request_id(existing_rows, prefix="LR"):
     max_num = 0
     for r in existing_rows:
-        m = re.fullmatch(r"LR(\d+)", str(r.get("Request ID", "")).strip())
+        m = re.fullmatch(prefix + r"(\d+)", str(r.get("Request ID", "")).strip())
         if m:
             max_num = max(max_num, int(m.group(1)))
-    return f"LR{max_num + 1:03d}"
+    return f"{prefix}{max_num + 1:03d}"
 
 
 def update_status(request_id, new_status):
-    sheet = get_sheet()
+    sheet = get_collections_sheet() if str(request_id).startswith("CL") else get_sheet()
     matches = sheet.findall(str(request_id), in_column=1)
     if not matches:
         raise ValueError(f"Request {request_id} was not found in the sheet.")
@@ -648,14 +809,9 @@ def view_request_details_dialog(row):
             st.rerun()
 
 
-def notify_ranjeet(request_id, employee_name, leave_type, from_date, to_date, reason):
+def notify_ranjeet(request_id, employee_name, leave_type, from_date, to_date, reason, notify_emails):
     approve_link = f"{APPROVAL_LINK_BASE_URL}?action=approve&requestId={request_id}&token={APPROVAL_TOKEN}"
     reject_link = f"{APPROVAL_LINK_BASE_URL}?action=reject&requestId={request_id}&token={APPROVAL_TOKEN}"
-
-    if current_user_email in APPROVER_EMAILS:
-        notify_emails = "ranjeet@grayquest.com"
-    else:
-        notify_emails = ",".join(APPROVER_EMAILS)
 
     payload = {
         "requestId": request_id,
@@ -669,7 +825,7 @@ def notify_ranjeet(request_id, employee_name, leave_type, from_date, to_date, re
         "notifyEmails": notify_emails,
     }
     try:
-        requests.post(APPS_SCRIPT_URL, json=payload, timeout=25)
+       requests.post(APPS_SCRIPT_URL, json=payload, timeout=25)
     except Exception as e:
         st.warning(f"Could not send the notification email, but your leave request was saved. (Debug: {e})")
 
@@ -773,7 +929,7 @@ def render_sidebar_calendar_heatmap():
     is_current_month = (view_year == today.year and view_month == today.month)
 
     records = load_leave_requests()
-    df = records_to_df(records)
+    df = visible_requests(records_to_df(records))
     approved = df[df["Status"] == "Approved"].copy()
     approved["_From"] = pd.to_datetime(approved["From"], errors="coerce")
     approved["_To"] = pd.to_datetime(approved["To"], errors="coerce")
@@ -938,7 +1094,7 @@ with st.sidebar.container():
         )
 
     with info_col:
-        role_label = "Approver" if is_approver else "Employee"
+        role_label = ROLE_LABELS.get(current_user_email, "Employee")
 
         st.markdown(
             f"""
@@ -969,7 +1125,7 @@ if is_approver and page == "Dashboard":
     st.write("Here's the latest overview of team leave requests.")
 
     records = load_leave_requests()
-    df = records_to_df(records)
+    df = visible_requests(records_to_df(records))
 
     pending_count = (df["Status"] == "Pending").sum()
     approved_count = (df["Status"] == "Approved").sum()
@@ -1030,7 +1186,7 @@ elif is_approver and page == "All Leave Requests":
     st.title("All Leave Requests")
 
     records = load_leave_requests()
-    df = records_to_df(records)
+    df = visible_requests(records_to_df(records))
 
     with st.container(border=True, key="table_wide_all_requests"):
         col1, col2, col3 = st.columns(3)
@@ -1055,7 +1211,7 @@ elif is_approver and page == "All Leave Requests":
         filtered = filter_by_search(filtered, search_text, ["Request ID", "Employee Name", "Leave Type"])
 
         render_paginated_table(
-            filtered[["Request ID", "Employee Name", "Leave Type", "From", "To", "Reason", "Status", "Applied On", "Document Link"]],
+            filtered[["Request ID", "Employee Name", "Team", "Senior Manager", "Leave Type", "From", "To", "Reason", "Status", "Applied On", "Document Link"]],
             key_prefix="all_requests",
             column_config={
                 "Applied On": st.column_config.TextColumn("Applied On", width="small"),
@@ -1082,7 +1238,7 @@ elif is_approver and page == "Team Overview":
     st.write("A quick look at leave activity across the team.")
 
     records = load_leave_requests()
-    df = records_to_df(records)
+    df = visible_requests(records_to_df(records))
 
     team_pending = (df["Status"] == "Pending").sum()
     team_approved = (df["Status"] == "Approved").sum()
@@ -1341,16 +1497,15 @@ elif is_approver and page == "Team Overview":
                     height=288
                 ).configure_view(strokeWidth=0)
 
-            with st.container(key="leave_type_chart_center"):
-                st.altair_chart(type_chart, use_container_width=False)
-                st.markdown("<div style='height:0px;'></div>", unsafe_allow_html=True)
+                with st.container(key="leave_type_chart_center"):
+                    st.altair_chart(type_chart, use_container_width=False)
+                    st.markdown("<div style='height:0px;'></div>", unsafe_allow_html=True)
 
     with col_right:
         with st.container(border=True, key="team_availability"):
             st.subheader("Team Availability")
 
-            employee_records = load_employees()
-            employees_df = employees_to_df(employee_records)
+            employees_df = team_availability_employees()
             active_employees_df = employees_df[employees_df["Active"].astype(str).str.upper() == "TRUE"]
             TOTAL_TEAM_MEMBERS = len(active_employees_df)
 
@@ -1513,7 +1668,7 @@ elif page == "Profile":
 
     with st.container(border=True):
         initial = current_user_name[0].upper() if current_user_name else "?"
-        role_label = "Approver" if is_approver else "Employee"
+        role_label = ROLE_LABELS.get(current_user_email, "Employee")
         role_bg = "#EFF6FF" if is_approver else "#ECFDF5"
         role_color = "#2563EB" if is_approver else "#059669"
 
@@ -1545,12 +1700,20 @@ elif page == "Profile":
                 """,
                 unsafe_allow_html=True,
             )
+
+        if current_user_email == HOD_EMAIL:
+            profile_team = "Credit & Collections"
+        elif my_team() == TEAM_COLLECTIONS:
+            profile_team = "Collections"
+        else:
+            profile_team = "Credit & Underwriting"
+
         with info_col2:
             st.markdown(
                 f"""
                 <div style="padding-bottom:20px;">
                     <div style="font-size:12px; color:#9CA3AF; text-transform:uppercase; letter-spacing:0.04em; font-weight:600;">Team</div>
-                    <div style="font-size:15px; color:#111827; margin-top:4px;">Credit & Underwriting</div>
+                    <div style="font-size:15px; color:#111827; margin-top:4px;">{profile_team}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1569,6 +1732,7 @@ elif page == "Apply for Leave":
         other_description = ""
         if leave_type == "Other":
             other_description = st.text_input("Please describe this leave type (required)")
+        team, senior_manager = select_team_and_manager("apply")
 
         with st.form("apply_leave_form"):
             start_date = st.date_input("Start Date")
@@ -1583,10 +1747,14 @@ elif page == "Apply for Leave":
             if submitted:
                 if leave_type == "Other" and not other_description.strip():
                     st.error("Please provide a description for 'Other' leave type before submitting.")
+                elif not team:
+                    st.error("Please select your team before submitting.")
+                elif team == TEAM_COLLECTIONS and not senior_manager:
+                    st.error("Please select your senior manager before submitting.")
                 else:
-                    sheet = get_sheet()
+                    sheet = leave_sheet_for(team)
                     existing_rows = sheet.get_all_records()
-                    existing_df = records_to_df(existing_rows)
+                    existing_df = records_to_df(get_sheet().get_all_records() + get_collections_sheet().get_all_records())
 
                     my_pending = existing_df[
                         (existing_df["Employee Name"] == current_user_name)
@@ -1614,9 +1782,9 @@ elif page == "Apply for Leave":
                             except Exception as e:
                                 st.error(f"Upload failed: {e}")
 
-                        new_id = next_request_id(existing_rows)
+                        new_id = next_request_id(existing_rows, "CL" if team == TEAM_COLLECTIONS else "LR")
 
-                        sheet.append_row([
+                        new_row = [
                             new_id,
                             current_user_name,
                             leave_type,
@@ -1627,9 +1795,14 @@ elif page == "Apply for Leave":
                             other_description,
                             document_link,
                             str(date.today()),
-                        ])
+                        ]
+                        if team == TEAM_COLLECTIONS:
+                            new_row.append(senior_manager)
+                        sheet.append_row(new_row)
+                        if team == TEAM_COLLECTIONS and current_user_email not in APPROVER_EMAILS:
+                            save_collections_employee(current_user_name, current_user_email, senior_manager)
 
-                        notify_ranjeet(new_id, current_user_name, leave_type, str(start_date), str(end_date), reason)
+                        notify_ranjeet(new_id, current_user_name, leave_type, str(start_date), str(end_date), reason, route_request(team, senior_manager))
 
                         st.success(f"Leave request {new_id} submitted successfully!")
                         st.cache_data.clear()
@@ -1646,6 +1819,7 @@ elif page == "Add Past Leave":
         other_description = ""
         if leave_type == "Other":
             other_description = st.text_input("Please describe this leave type (required)", key="past_leave_other_desc")
+            team, senior_manager = select_team_and_manager("past")
 
         with st.form("add_past_leave_form"):
             first_date = st.date_input("First Date", value=date.today())
@@ -1657,15 +1831,19 @@ elif page == "Add Past Leave":
             if submitted:
                 if leave_type == "Other" and not other_description.strip():
                     st.error("Please provide a description for 'Other' leave type before submitting.")
+                elif not team:
+                    st.error("Please select your team before submitting.")
+                elif team == TEAM_COLLECTIONS and not senior_manager:
+                    st.error("Please select your senior manager before submitting.")
                 else:
                     start_date = first_date
                     end_date = first_date + pd.Timedelta(days=int(num_days) - 1)
 
-                    sheet = get_sheet()
+                    sheet = leave_sheet_for(team)
                     existing_rows = sheet.get_all_records()
-                    new_id = f"LR{len(existing_rows) + 1:03d}"
+                    new_id = next_request_id(existing_rows, "CL" if team == TEAM_COLLECTIONS else "LR")
 
-                    sheet.append_row([
+                    new_row = [
                         new_id,
                         current_user_name,
                         leave_type,
@@ -1676,7 +1854,12 @@ elif page == "Add Past Leave":
                         other_description,
                         "",
                         str(date.today()),
-                    ])
+                    ]
+                    if team == TEAM_COLLECTIONS:
+                        new_row.append(senior_manager)
+                    sheet.append_row(new_row)
+                    if team == TEAM_COLLECTIONS and current_user_email not in APPROVER_EMAILS:
+                        save_collections_employee(current_user_name, current_user_email, senior_manager)
 
                     st.success(f"Past leave logged successfully ({start_date} to {end_date}, {num_days} day(s)).")
                     st.cache_data.clear()
