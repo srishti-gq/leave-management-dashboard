@@ -7,7 +7,7 @@ from googleapiclient.http import MediaIoBaseUpload
 import io
 import requests
 import re
-from datetime import date
+from datetime import date, timedelta
 import calendar
 import altair as alt
 
@@ -554,7 +554,7 @@ def upload_document(uploaded_file):
 COLLECTIONS_LEAVE_COLUMNS = [
     "Request ID", "Employee Name", "Leave Type", "From", "To",
     "Reason", "Status", "Other Description", "Document Link", "Applied On",
-    "Senior Manager",
+    "Senior Manager", "Leave Dates",
 ]
 COLLECTIONS_EMPLOYEE_COLUMNS = ["Employee Name", "Email", "Active", "Senior Manager"]
 
@@ -669,14 +669,14 @@ if "employee_registered" not in st.session_state:
 LEAVE_COLUMNS = [
     "Request ID", "Employee Name", "Leave Type", "From", "To",
     "Reason", "Status", "Other Description", "Document Link", "Applied On",
-    "Team", "Senior Manager",
+    "Team", "Senior Manager", "Leave Dates",
 ]
 
 def records_to_df(records):
     if not records:
         return pd.DataFrame(columns=LEAVE_COLUMNS)
     df = pd.DataFrame(records)
-    for col in ["Team", "Senior Manager"]:
+    for col in ["Team", "Senior Manager", "Leave Dates"]:
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("").astype(str).str.strip()
@@ -765,6 +765,109 @@ def update_status(request_id, new_status):
             break
     sheet.update_cell(target.row, 7, new_status)
 
+def leave_days(row):
+    dates_text = str(row.get("Leave Dates", "") or "").strip()
+    if dates_text:
+        days = [pd.to_datetime(d.strip(), errors="coerce") for d in dates_text.split(",") if d.strip()]
+        return [d.normalize() for d in days if not pd.isna(d)]
+    start = pd.to_datetime(row.get("From"), errors="coerce")
+    end = pd.to_datetime(row.get("To"), errors="coerce")
+    if pd.isna(start) or pd.isna(end):
+        return []
+    return list(pd.date_range(start.normalize(), end.normalize()))
+
+
+def format_days(days):
+    return ", ".join(pd.Timestamp(d).strftime("%d %b %Y") for d in days)
+
+
+def pack_dates(dates):
+    days = sorted(set(pd.Timestamp(d).date() for d in dates))
+    consecutive = all((b - a).days == 1 for a, b in zip(days, days[1:]))
+    leave_dates = "" if consecutive else ", ".join(str(d) for d in days)
+    return str(days[0]), str(days[-1]), leave_dates
+
+def calendar_date_picker(key_prefix, start_with=()):
+    list_key = f"{key_prefix}_dates"
+    if st.session_state.pop(f"{key_prefix}_clear_dates", False) or list_key not in st.session_state:
+        st.session_state[list_key] = sorted(start_with)
+
+    pick_col, add_col = st.columns([3, 1], vertical_alignment="bottom")
+    with pick_col:
+        day_to_add = st.date_input("Pick a date from the calendar", key=f"{key_prefix}_pick_day")
+    with add_col:
+        if st.button("➕ Add date", key=f"{key_prefix}_add_day", use_container_width=True):
+            st.session_state[list_key] = sorted(set(st.session_state[list_key]) | {day_to_add})
+
+    return st.multiselect(
+        "Selected dates (click ✕ to remove a date)",
+        options=st.session_state[list_key],
+        key=list_key,
+        format_func=lambda d: d.strftime("%a, %d %b %Y"),
+        placeholder="No dates added yet – pick a date above and click Add date",
+    )
+
+
+
+def date_choices(extra=()):
+    first = date.today() - timedelta(days=30)
+    days = [first + timedelta(days=i) for i in range(211)]
+    return sorted(set(days) | set(extra))
+
+
+def find_date_clash(dates, ignore_request_id=None):
+    wanted = set(pd.Timestamp(d).normalize() for d in dates)
+    all_rows = get_sheet().get_all_records() + get_collections_sheet().get_all_records()
+    for r in all_rows:
+        if str(r.get("Employee Name", "")) != current_user_name:
+            continue
+        if str(r.get("Status", "")) not in ("Pending", "Approved"):
+            continue
+        if ignore_request_id and str(r.get("Request ID", "")) == str(ignore_request_id):
+            continue
+        common = wanted & set(leave_days(r))
+        if common:
+            return r, sorted(common)
+    return None, []
+
+
+def clash_message(clash_row, clash_days):
+    return (
+        f"You have already applied for {format_days(clash_days)} "
+        f"(request {clash_row['Request ID']}, status: {clash_row['Status']}). "
+        f"Please choose other dates, or edit/withdraw that request from My Leave Requests."
+    )
+
+
+def leave_dates_column(sheet):
+    headers = [h.strip() for h in sheet.row_values(1)]
+    if "Leave Dates" not in headers:
+        sheet.update_cell(1, len(headers) + 1, "Leave Dates")
+        headers.append("Leave Dates")
+    return headers.index("Leave Dates") + 1
+
+
+def update_leave_dates(request_id, from_date, to_date, leave_dates):
+    sheet = get_collections_sheet() if str(request_id).startswith("CL") else get_sheet()
+    matches = sheet.findall(str(request_id), in_column=1)
+    if not matches:
+        raise ValueError(f"Request {request_id} was not found in the sheet.")
+    target = matches[0]
+    for cell in matches:
+        if sheet.cell(cell.row, 7).value == "Pending":
+            target = cell
+            break
+    sheet.update_cell(target.row, 4, from_date)
+    sheet.update_cell(target.row, 5, to_date)
+    sheet.update_cell(target.row, leave_dates_column(sheet), leave_dates)
+
+
+def on_leave_on(df, day):
+    if df.empty:
+        return df
+    day = pd.Timestamp(day).normalize()
+    return df[df.apply(lambda r: day in leave_days(r), axis=1)]
+
 
 @st.dialog("Review Leave Request")
 def review_request_dialog(row):
@@ -772,6 +875,8 @@ def review_request_dialog(row):
     st.write(f"**Employee:** {row['Employee Name']}")
     st.write(f"**Leave Type:** {row['Leave Type']}")
     st.write(f"**Dates:** {row['From']} to {row['To']}")
+    if str(row.get("Leave Dates", "")).strip():
+        st.write(f"**Only these days:** {format_days(leave_days(row))}")
     st.write(f"**Reason:** {row['Reason']}")
     st.write(f"**Current Status:** {row['Status']}")
 
@@ -792,6 +897,8 @@ def view_request_details_dialog(row):
     if row["Leave Type"] == "Other" and row.get("Other Description"):
         st.write(f"**Description:** {row['Other Description']}")
     st.write(f"**From:** {row['From']}  **To:** {row['To']}")
+    if str(row.get("Leave Dates", "")).strip():
+        st.write(f"**Only these days:** {format_days(leave_days(row))}")
     st.write(f"**Reason:** {row['Reason']}")
     st.write(f"**Status:** {row['Status']}")
     st.write(f"**Applied On:** {row['Applied On']}")
@@ -803,6 +910,26 @@ def view_request_details_dialog(row):
 
     if row["Status"] == "Pending":
         st.divider()
+        with st.expander("✏️ Edit dates"):
+            current_days = [d.date() for d in leave_days(row)]
+            new_days = calendar_date_picker(f"edit_{row['Request ID']}", start_with=current_days)
+            if st.button("Save new dates", key=f"save_dates_{row['Request ID']}"):
+                if not new_days:
+                    st.error("Please select at least one date.")
+                else:
+                    clash_row, clash_days = find_date_clash(new_days, ignore_request_id=row["Request ID"])
+                    if clash_row:
+                        st.error(clash_message(clash_row, clash_days))
+                    else:
+                        new_from, new_to, new_leave_dates = pack_dates(new_days)
+                        update_leave_dates(row["Request ID"], new_from, new_to, new_leave_dates)
+                        notify_ranjeet(
+                            row["Request ID"], current_user_name, row["Leave Type"], new_from, new_to,
+                            f"(Dates updated) {row['Reason']}",
+                            route_request(row.get("Team", TEAM_CREDIT), row.get("Senior Manager", "")),
+                        )
+                        st.cache_data.clear()
+                        st.rerun()
         if st.button("Withdraw Request", type="primary"):
             update_status(row["Request ID"], "Withdrawn")
             st.cache_data.clear()
@@ -913,6 +1040,8 @@ LEAVE_TYPE_ABBR = {
     "Emergency Leave": "EL",
     "Personal Leave": "PRL",
     "Half Day": "HD",
+    "Half Day 1": "HD1",
+    "Half Day 2": "HD2",
     "Early Login": "ELI",
     "Early Logout": "ELO",
 }
@@ -936,11 +1065,12 @@ def render_sidebar_calendar_heatmap():
 
     day_info = {}
     for _, r in approved.iterrows():
-        if pd.isna(r["_From"]) or pd.isna(r["_To"]):
+        days = leave_days(r)
+        if not days:
             continue
-        total_days = (r["_To"] - r["_From"]).days + 1
+        total_days = len(days)
         abbr = LEAVE_TYPE_ABBR.get(r["Leave Type"], r["Leave Type"][:2].upper())
-        for d in pd.date_range(r["_From"], r["_To"]):
+        for d in days:
             if d.year == view_year and d.month == view_month:
                 day_info.setdefault(d.day, []).append((r["Employee Name"], abbr, total_days))
 
@@ -1211,7 +1341,7 @@ elif is_approver and page == "All Leave Requests":
         filtered = filter_by_search(filtered, search_text, ["Request ID", "Employee Name", "Leave Type"])
 
         render_paginated_table(
-            filtered[["Request ID", "Employee Name", "Team", "Senior Manager", "Leave Type", "From", "To", "Reason", "Status", "Applied On", "Document Link"]],
+            filtered[["Request ID", "Employee Name", "Team", "Senior Manager", "Leave Type", "From", "To", "Leave Dates", "Reason", "Status", "Applied On", "Document Link"]],
             key_prefix="all_requests",
             column_config={
                 "Applied On": st.column_config.TextColumn("Applied On", width="small"),
@@ -1280,11 +1410,7 @@ elif is_approver and page == "Team Overview":
     approved_all = df[df["Status"] == "Approved"].copy()
     daily_rows = []
     for _, r in approved_all.iterrows():
-        start = pd.to_datetime(r["From"], errors="coerce")
-        end = pd.to_datetime(r["To"], errors="coerce")
-        if pd.isna(start) or pd.isna(end):
-            continue
-        for d in pd.date_range(start, end):
+        for d in leave_days(r):
             daily_rows.append({"Employee Name": r["Employee Name"], "Date": d, "Leave Type": r["Leave Type"]})
     daily_leaves_df = pd.DataFrame(daily_rows, columns=["Employee Name", "Date", "Leave Type"])
 
@@ -1298,9 +1424,7 @@ elif is_approver and page == "Team Overview":
         approved_all["_From"] = pd.to_datetime(approved_all["From"], errors="coerce")
         approved_all["_To"] = pd.to_datetime(approved_all["To"], errors="coerce")
 
-        on_leave_today = approved_all[
-            (approved_all["_From"] <= selected_date_ts) & (approved_all["_To"] >= selected_date_ts)
-        ]
+        on_leave_today = on_leave_on(approved_all, selected_date_ts)
 
         people_count = on_leave_today["Employee Name"].nunique()
         st.markdown(f"**People on Leave: {people_count}**")
@@ -1512,8 +1636,7 @@ elif is_approver and page == "Team Overview":
             selected_avail_date = st.date_input("Select Date", value=date.today(), key="team_overview_availability_date")
             avail_date_ts = pd.Timestamp(selected_avail_date)
 
-            on_leave_mask = (approved_all["_From"] <= avail_date_ts) & (approved_all["_To"] >= avail_date_ts)
-            on_leave_employees = approved_all.loc[on_leave_mask, "Employee Name"].nunique()
+            on_leave_employees = on_leave_on(approved_all, avail_date_ts)["Employee Name"].nunique()
             available_count = max(0, TOTAL_TEAM_MEMBERS - on_leave_employees)
 
             members_col, leave_col = st.columns(2)
@@ -1646,7 +1769,7 @@ elif page == "My Leave Requests":
         filtered = filter_by_search(filtered, search_text, ["Request ID", "Employee Name", "Leave Type"])
 
         render_paginated_table(
-            filtered[["Request ID", "Leave Type", "From", "To", "Reason", "Status", "Applied On", "Document Link"]],
+            filtered[["Request ID", "Leave Type", "From", "To", "Leave Dates", "Reason", "Status", "Applied On", "Document Link"]],
             key_prefix="my_requests",
             column_config={
                 "Applied On": st.column_config.TextColumn("Applied On", width="small"),
@@ -1726,7 +1849,7 @@ elif page == "Apply for Leave":
     st.title("Apply for Leave")
 
     with st.container(border=True):
-        leave_types = ["Planned Leave", "Sick Leave", "Emergency Leave", "Personal Leave", "Half Day", "Early Login", "Early Logout", "Other"]
+        leave_types = ["Planned Leave", "Sick Leave", "Emergency Leave", "Personal Leave", "Half Day 1", "Half Day 2", "Early Login", "Early Logout", "Other"]
         leave_type = st.selectbox("Leave Type", leave_types)
 
         other_description = ""
@@ -1734,9 +1857,18 @@ elif page == "Apply for Leave":
             other_description = st.text_input("Please describe this leave type (required)")
         team, senior_manager = select_team_and_manager("apply")
 
+        date_mode = st.radio("How do you want to pick dates?", ["Date range", "Specific dates"], horizontal=True, key="apply_date_mode")
+
+        picked_dates = []
+        if date_mode == "Specific dates":
+            picked_dates = calendar_date_picker("apply")
+
         with st.form("apply_leave_form"):
-            start_date = st.date_input("Start Date")
-            end_date = st.date_input("End Date")
+            if date_mode == "Date range":
+                start_date = st.date_input("Start Date")
+                end_date = st.date_input("End Date")
+            else:
+                start_date = end_date = date.today()
             reason = st.text_area("Reason")
             uploaded_file = st.file_uploader(
                 "Attach supporting document (optional)",
@@ -1751,29 +1883,19 @@ elif page == "Apply for Leave":
                     st.error("Please select your team before submitting.")
                 elif team == TEAM_COLLECTIONS and not senior_manager:
                     st.error("Please select your senior manager before submitting.")
+                elif date_mode == "Date range" and end_date < start_date:
+                    st.error("End Date can't be before Start Date.")
+                elif date_mode == "Specific dates" and not picked_dates:
+                    st.error("Please select at least one date.")
                 else:
                     sheet = leave_sheet_for(team)
                     existing_rows = sheet.get_all_records()
-                    existing_df = records_to_df(get_sheet().get_all_records() + get_collections_sheet().get_all_records())
+                    selected_days = list(pd.date_range(start_date, end_date)) if date_mode == "Date range" else picked_dates
+                    from_str, to_str, leave_dates = pack_dates(selected_days)
+                    clash_row, clash_days = find_date_clash(selected_days)
 
-                    my_pending = existing_df[
-                        (existing_df["Employee Name"] == current_user_name)
-                        & (existing_df["Status"] == "Pending")
-                    ].copy()
-                    my_pending["_From"] = pd.to_datetime(my_pending["From"], errors="coerce")
-                    my_pending["_To"] = pd.to_datetime(my_pending["To"], errors="coerce")
-                    overlapping = my_pending[
-                        (my_pending["_From"] <= pd.Timestamp(end_date))
-                        & (my_pending["_To"] >= pd.Timestamp(start_date))
-                    ]
-
-                    if not overlapping.empty:
-                        clash = overlapping.iloc[0]
-                        st.error(
-                            f"You already have a pending request ({clash['Request ID']}) for "
-                            f"{clash['From']} to {clash['To']}. Please wait until it's approved or "
-                            f"rejected, or withdraw it from My Leave Requests, before applying for these dates again."
-                        )
+                    if clash_row:
+                        st.error(clash_message(clash_row, clash_days))
                     else:
                         document_link = ""
                         if uploaded_file is not None:
@@ -1788,8 +1910,8 @@ elif page == "Apply for Leave":
                             new_id,
                             current_user_name,
                             leave_type,
-                            str(start_date),
-                            str(end_date),
+                            from_str,
+                            to_str,
                             reason,
                             "Pending",
                             other_description,
@@ -1798,12 +1920,18 @@ elif page == "Apply for Leave":
                         ]
                         if team == TEAM_COLLECTIONS:
                             new_row.append(senior_manager)
+                        if leave_dates:
+                            dates_col = leave_dates_column(sheet)
+                            new_row += [""] * (dates_col - 1 - len(new_row))
+                            new_row.append(leave_dates)
                         sheet.append_row(new_row)
                         if team == TEAM_COLLECTIONS and current_user_email not in APPROVER_EMAILS:
                             save_collections_employee(current_user_name, current_user_email, senior_manager)
 
-                        notify_ranjeet(new_id, current_user_name, leave_type, str(start_date), str(end_date), reason, route_request(team, senior_manager))
+                        notify_reason = f"{reason} (Dates: {format_days(selected_days)})" if leave_dates else reason
+                        notify_ranjeet(new_id, current_user_name, leave_type, from_str, to_str, notify_reason, route_request(team, senior_manager))
 
+                        st.session_state["apply_clear_dates"] = True
                         st.success(f"Leave request {new_id} submitted successfully!")
                         st.cache_data.clear()
 
@@ -1838,6 +1966,11 @@ elif page == "Add Past Leave":
                 else:
                     start_date = first_date
                     end_date = first_date + pd.Timedelta(days=int(num_days) - 1)
+
+                    clash_row, clash_days = find_date_clash(pd.date_range(start_date, end_date))
+                    if clash_row:
+                        st.error(clash_message(clash_row, clash_days))
+                        st.stop()
 
                     sheet = leave_sheet_for(team)
                     existing_rows = sheet.get_all_records()
