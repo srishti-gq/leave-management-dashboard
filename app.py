@@ -1941,13 +1941,13 @@ elif page == "Add Past Leave":
     st.write("Use this to log leave you've already taken in the past — it's recorded directly, no approval needed.")
 
     with st.container(border=True):
-        leave_types = ["Planned Leave", "Sick Leave", "Emergency Leave", "Personal Leave", "Half Day", "Early Login", "Early Logout", "Other"]
+        leave_types = ["Planned Leave", "Sick Leave", "Emergency Leave", "Personal Leave", "Half Day 1", "Half Day 2", "Early Login", "Early Logout", "Other"]
         leave_type = st.selectbox("Leave Type", leave_types, key="past_leave_type")
 
         other_description = ""
         if leave_type == "Other":
             other_description = st.text_input("Please describe this leave type (required)", key="past_leave_other_desc")
-            team, senior_manager = select_team_and_manager("past")
+        team, senior_manager = select_team_and_manager("past")
 
         with st.form("add_past_leave_form"):
             first_date = st.date_input("First Date", value=date.today())
